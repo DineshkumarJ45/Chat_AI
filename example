@@ -1,0 +1,288 @@
+
+
+#To create  API
+
+
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import FastAPI,Depends
+#HTTPException used to handle the Errors in API response 
+# depends is used to check user authentication before Api runs
+from fastapi import HTTPException,Depends
+from pwdlib import PasswordHash# hash password for securety 
+from pydantic import BaseModel, EmailStr, Field, model_validator #stor local data
+import secrets
+import uuid #randomly generate user_id (universally unique identifier)
+from datetime import datetime, timezone, timedelta
+import hashlib
+from sqlalchemy import Column, String, create_engine
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
+
+
+#create a Fast Api 
+app = FastAPI(
+    title = "MY AI Chatbot API",
+    description ="CHATBOT API in FastAPI"
+)
+security = HTTPBearer()# FastApi to read the bearer token from request
+
+
+
+
+password_hash = PasswordHash.recommended()#password hashing =for security purpose
+
+#hash the token for security purpose and SHA256 for return object to string
+def hash_token(token: str):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+Base = declarative_base()
+
+#to store data locally 
+users = {}
+tokens = {}
+access_tokens = {}
+messages =[]
+
+#hash password
+def hash_password(password:str):
+    return password_hash.hash(password)
+
+#verify password
+def verify_password(password:str,hashed_password:str):
+    return password_hash.verify(password,hashed_password)
+
+
+ACCESS_TOKEN_TIME=30
+REFRESH_TOKEN_DAYS=7
+
+#basemodel
+class RegisterRequest(BaseModel):
+    email:str
+    password:str
+
+class LoginRequest(BaseModel):
+    email:str
+    password:str
+
+class ChatMessage(BaseModel):
+    message:str    
+
+
+class LoginSchemas(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8)       
+
+
+
+# Modules
+class LoginModels(Base):
+    __tablename__='login'
+    id = Column(
+        String(32),
+        primary_key=True,
+        default=uuid
+    )
+    email = Column(String(100), unique=True, nullable=False)
+    password = Column(String, nullable=False)
+ 
+     
+# tokens
+def create_access_token(user_id: str):
+    token = secrets.token_urlsafe(32)
+    token_hash=hash_token(token)
+
+    access_tokens[token_hash]= {
+        "user_id":user_id,
+        "access_token": token,
+        "token_type": "bearer",
+        "expire":datetime.now(timezone.utc) + timedelta(
+        minutes=ACCESS_TOKEN_TIME)
+    }
+    return token
+
+
+# Generate Refresh Token
+def create_refresh_token(user_id: str):
+
+    token = secrets.token_urlsafe(32)
+    token_hash=hash_token(token)
+
+    access_tokens[token_hash]= {
+        "user_id":user_id,
+        "access_token": token,
+        "token_type": "bearer",
+        "expire":datetime.now(timezone.utc) + timedelta(
+        minutes=REFRESH_TOKEN_DAYS)
+    }
+    return token
+
+
+@app.post("/auth/login")
+def login(login_data:LoginSchemas):
+
+    user =LoginModels 
+
+    try:
+        if not login_data:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid Email or Password"
+            )
+        access_token =create_access_token(str(user.id))
+        refresh_token=create_refresh_token(str(user.id))
+
+        return {
+        "message": "Login successful",
+        "data": {
+            "access_token":access_token,
+            "refresh_token":refresh_token,
+            "token_type":'bearer',
+            "expire_in":18000
+        }
+    }
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("Login error:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Login failed"
+        )
+
+
+
+
+
+
+
+
+
+
+
+#check bearer token
+def get_current_user(credentials:HTTPAuthorizationCredentials = Depends(security)):
+    token =credentials.credentials
+    user_id =tokens.get(token)
+
+    if not  user_id:
+        raise HTTPException(
+            status_code =401,
+            detail ="Invalid or expired token"
+        )
+    for user in users.values():
+        if user["user_id"] == user_id:
+            return user
+
+    raise HTTPException(
+        status_code=401,
+        detail="User not found"
+    )
+
+
+
+
+@app.get("/")
+def home():
+    return {
+    "message":"Welcom Ai Chatbot API"}
+
+@app.get("/health")
+def health():
+    return{
+        "message":"API is correctly running"
+    }
+
+#register user
+@app.post("/register")
+def register(user:RegisterRequest):
+
+    #check if already user exist or not
+    if user.email in users:
+        raise HTTPException(
+            status_code = 400,
+            detail ="user mail has already registered"
+        )    
+    #create uuid for user
+    user_id =str(uuid.uuid4())
+    
+    #convert password to hash
+    hashed_password = hash_password(user.password)
+    
+    users[user.email] = {
+        "user_id": user_id,
+        "email":user.email,
+        "password":hashed_password
+    }
+
+    return{
+        "message":"user register successfully ",
+        "user_id" : user_id
+    }
+
+
+#login user
+@app.post("/login")
+def login(user:LoginRequest):
+   
+    existing_user = users.get(user.email)
+    #check if user emailexits or not 
+    if not existing_user:
+        raise HTTPException(
+            status_code = 400,
+            detail =" user mail is not register"
+    )
+    #password verify
+    if not verify_password(user.password, existing_user["password"]):
+        raise HTTPException(
+            staus_code =400,
+            detail ="Invalid password "
+        )
+#after login random Bearer token creates
+    token = secrets.token_urlsafe(32)
+
+    tokens[token] = existing_user["user_id"]
+    return{
+        "message":"user login successfully",
+        "user_id":existing_user["user_id"], 
+        "access_token": token,
+        "token_type": "bearer"
+    }
+
+
+
+#messages send
+@app.post("/send_message")
+def send_message(chat:ChatMessage,current_user :dict =Depends(get_current_user)):
+
+    ai_response = "Hi ,How can i help you today?"
+
+    #create new message
+    new_message = {
+        "message_id":str(uuid.uuid4()),
+        "user_id":current_user["user_id"],
+        "message":chat.message,
+        "ai_response":ai_response
+    }
+
+    messages.append(new_message)
+
+    return{
+        "message":"message send successfully",
+        "data":new_message
+    }
+
+#message by current user
+@app.get("/get_message")
+def get_message(current_user:dict = Depends(get_current_user)):
+    
+    user_messages = [
+        msg for msg in messages
+        if msg["user_id"] == current_user["user_id"]
+    ]
+
+    return {
+        "total": len(user_messages),
+        "data": user_messages
+    }
